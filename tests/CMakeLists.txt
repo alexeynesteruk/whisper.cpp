@@ -96,6 +96,14 @@ target_link_libraries(${UTF8_TEST} PRIVATE common)
 add_test(NAME ${UTF8_TEST} COMMAND ${UTF8_TEST})
 set_tests_properties(${UTF8_TEST} PROPERTIES LABELS "unit")
 
+# Model loading unit test
+set(MODEL_LOAD_TEST test-model-load)
+add_executable(${MODEL_LOAD_TEST} ${MODEL_LOAD_TEST}.cpp)
+target_include_directories(${MODEL_LOAD_TEST} PRIVATE ../include ../ggml/include)
+target_link_libraries(${MODEL_LOAD_TEST} PRIVATE whisper)
+add_test(NAME ${MODEL_LOAD_TEST} COMMAND ${MODEL_LOAD_TEST})
+set_tests_properties(${MODEL_LOAD_TEST} PROPERTIES LABELS "unit")
+
 # VAD test tests VAD in isolation
 set(VAD_TEST test-vad)
 add_executable(${VAD_TEST} ${VAD_TEST}.cpp)
@@ -177,4 +185,14 @@ add_parakeet_transcription_test(
     samples/diffusion2023-07-03.flac
     tests/parakeet-expected-diffusion-output.txt
     0.95)
+
+# log_mel_spectrogram out-of-bounds read on very short audio (issue #3923)
+set(MEL_OOB_TEST test-log-mel-oob)
+add_executable(${MEL_OOB_TEST} ${MEL_OOB_TEST}.cpp)
+target_include_directories(${MEL_OOB_TEST} PRIVATE ../include ../ggml/include ../examples)
+target_link_libraries(${MEL_OOB_TEST} PRIVATE common)
+target_compile_definitions(${MEL_OOB_TEST} PRIVATE
+    WHISPER_MODEL_PATH="${PROJECT_SOURCE_DIR}/models/for-tests-ggml-tiny.bin")
+add_test(NAME ${MEL_OOB_TEST} COMMAND ${MEL_OOB_TEST})
+set_tests_properties(${MEL_OOB_TEST} PROPERTIES LABELS "unit;gh")
 

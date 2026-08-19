@@ -602,6 +602,39 @@ struct whisper_hparams {
     float   eps           = 1e-5f;
 };
 
+static bool whisper_is_valid_ftype(int32_t ftype) {
+    switch ((ggml_ftype) ftype) {
+        case GGML_FTYPE_ALL_F32:
+        case GGML_FTYPE_MOSTLY_F16:
+        case GGML_FTYPE_MOSTLY_BF16:
+        case GGML_FTYPE_MOSTLY_Q4_0:
+        case GGML_FTYPE_MOSTLY_Q4_1:
+        case GGML_FTYPE_MOSTLY_Q1_0:
+        case GGML_FTYPE_MOSTLY_Q5_0:
+        case GGML_FTYPE_MOSTLY_Q5_1:
+        case GGML_FTYPE_MOSTLY_Q8_0:
+        case GGML_FTYPE_MOSTLY_MXFP4:
+        case GGML_FTYPE_MOSTLY_NVFP4:
+        case GGML_FTYPE_MOSTLY_Q2_K:
+        case GGML_FTYPE_MOSTLY_Q3_K:
+        case GGML_FTYPE_MOSTLY_Q4_K:
+        case GGML_FTYPE_MOSTLY_Q5_K:
+        case GGML_FTYPE_MOSTLY_Q6_K:
+        case GGML_FTYPE_MOSTLY_IQ2_XXS:
+        case GGML_FTYPE_MOSTLY_IQ2_XS:
+        case GGML_FTYPE_MOSTLY_IQ3_XXS:
+        case GGML_FTYPE_MOSTLY_IQ1_S:
+        case GGML_FTYPE_MOSTLY_IQ1_M:
+        case GGML_FTYPE_MOSTLY_IQ4_NL:
+        case GGML_FTYPE_MOSTLY_IQ4_XS:
+        case GGML_FTYPE_MOSTLY_IQ3_S:
+        case GGML_FTYPE_MOSTLY_IQ2_S:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // audio encoding layer
 struct whisper_layer_encoder {
     // encoder.blocks.*.attn_ln
@@ -1552,11 +1585,11 @@ static bool whisper_model_load(struct whisper_model_loader * loader, whisper_con
 
         // for the big tensors, we have the option to store the data in 16-bit floats or quantized
         // in order to save memory and also to speed up the computation
-        wctx.wtype = ggml_ftype_to_ggml_type((ggml_ftype) (model.hparams.ftype));
-        if (wctx.wtype == GGML_TYPE_COUNT) {
+        if (!whisper_is_valid_ftype(model.hparams.ftype)) {
             WHISPER_LOG_ERROR("%s: invalid model (bad ftype value %d)\n", __func__, model.hparams.ftype);
             return false;
         }
+        wctx.wtype = ggml_ftype_to_ggml_type((ggml_ftype) (model.hparams.ftype));
 
         WHISPER_LOG_INFO("%s: n_vocab       = %d\n", __func__, hparams.n_vocab);
         WHISPER_LOG_INFO("%s: n_audio_ctx   = %d\n", __func__, hparams.n_audio_ctx);
@@ -2074,6 +2107,18 @@ static struct ggml_cgraph * whisper_build_graph_encoder(
 
     const float KQscale = 1.0f/sqrtf(float(n_state_head));
 
+    // with flash attention the self-attention K/V are viewed zero-padded to
+    // n_ctx_pad, but only n_ctx rows are written - the padding holds stale
+    // data from previous calls, so it must be masked out
+    struct ggml_tensor * KQ_mask_f16 = nullptr;
+    if (wctx.params.flash_attn) {
+        struct ggml_tensor * KQ_mask = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_ctx_pad, n_ctx, 1);
+        ggml_set_name(KQ_mask, "KQ_mask_enc");
+        ggml_set_input(KQ_mask);
+
+        KQ_mask_f16 = ggml_cast(ctx0, KQ_mask, GGML_TYPE_F16);
+    }
+
     // ===================================================================
     // NOTE: experimenting with partial evaluation of the encoder (ignore)
     //static int iter = -1;
@@ -2162,7 +2207,7 @@ static struct ggml_cgraph * whisper_build_graph_encoder(
                             ggml_element_size(kv_pad.v)*n_state_head,
                             0);
 
-                cur = ggml_flash_attn_ext(ctx0, Q, K, V, nullptr, KQscale, 0.0f, 0.0f);
+                cur = ggml_flash_attn_ext(ctx0, Q, K, V, KQ_mask_f16, KQscale, 0.0f, 0.0f);
 
                 cur = ggml_reshape_2d(ctx0, cur, n_state, n_ctx);
             } else {
@@ -2434,6 +2479,28 @@ static bool whisper_encode_internal(
             return false;
         }
 
+        // mask out the padded part of the flash-attention K/V views
+        {
+            struct ggml_tensor * KQ_mask = ggml_graph_get_tensor(gf, "KQ_mask_enc");
+            if (KQ_mask) {
+                const int n_ctx     = wstate.exp_n_audio_ctx > 0 ? wstate.exp_n_audio_ctx : wctx.model.hparams.n_audio_ctx;
+                const int n_ctx_pad = GGML_PAD(n_ctx, 256);
+
+                wstate.inp_mask.resize(ggml_nelements(KQ_mask));
+
+                float * data = wstate.inp_mask.data();
+                memset(data, 0, ggml_nbytes(KQ_mask));
+
+                for (int j = 0; j < n_ctx; ++j) {
+                    for (int i = n_ctx; i < n_ctx_pad; ++i) {
+                        data[j*n_ctx_pad + i] = -INFINITY;
+                    }
+                }
+
+                ggml_backend_tensor_set(KQ_mask, wstate.inp_mask.data(), 0, ggml_nelements(KQ_mask)*sizeof(float));
+            }
+        }
+
         if (!ggml_graph_compute_helper(sched, gf, n_threads)) {
             return false;
         }
@@ -2516,6 +2583,18 @@ static struct ggml_cgraph * whisper_build_graph_decoder(
     ggml_set_input(KQ_mask);
 
     struct ggml_tensor * KQ_mask_f16 = ggml_cast(ctx0, KQ_mask, GGML_TYPE_F16);
+
+    // with flash attention the cross-attention K/V are viewed zero-padded to
+    // n_audio_ctx_pad, but only n_audio_ctx rows are written - the padding
+    // holds stale data from previous calls, so it must be masked out
+    struct ggml_tensor * KQ_mask_cross_f16 = nullptr;
+    if (wctx.params.flash_attn) {
+        struct ggml_tensor * KQ_mask_cross = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_audio_ctx_pad, n_tokens, 1);
+        ggml_set_name(KQ_mask_cross, "KQ_mask_cross");
+        ggml_set_input(KQ_mask_cross);
+
+        KQ_mask_cross_f16 = ggml_cast(ctx0, KQ_mask_cross, GGML_TYPE_F16);
+    }
 
     // token encoding + position encoding
     struct ggml_tensor * cur =
@@ -2698,7 +2777,7 @@ static struct ggml_cgraph * whisper_build_graph_decoder(
                             ggml_element_size(wstate.kv_cross.v)*n_state_head,
                             ggml_element_size(wstate.kv_cross.v)*n_state*n_audio_ctx_pad*il);
 
-                cur = ggml_flash_attn_ext(ctx0, Q, Kcross, Vcross, nullptr, KQscale, 0.0f, 0.0f);
+                cur = ggml_flash_attn_ext(ctx0, Q, Kcross, Vcross, KQ_mask_cross_f16, KQscale, 0.0f, 0.0f);
 
                 cur = ggml_reshape_2d(ctx0, cur, n_state, n_tokens);
             } else {
@@ -2943,6 +3022,28 @@ static bool whisper_decode_internal(
             }
 
             ggml_backend_tensor_set(KQ_mask, wstate.inp_mask.data(), 0, ggml_nelements(KQ_mask)*sizeof(float));
+        }
+
+        // mask out the padded part of the flash-attention cross K/V views
+        {
+            struct ggml_tensor * KQ_mask_cross = ggml_graph_get_tensor(gf, "KQ_mask_cross");
+            if (KQ_mask_cross) {
+                const int n_audio_ctx     = wstate.exp_n_audio_ctx > 0 ? wstate.exp_n_audio_ctx : wctx.model.hparams.n_audio_ctx;
+                const int n_audio_ctx_pad = GGML_PAD(n_audio_ctx, 256);
+
+                wstate.inp_mask.resize(ggml_nelements(KQ_mask_cross));
+
+                float * data = wstate.inp_mask.data();
+                memset(data, 0, ggml_nbytes(KQ_mask_cross));
+
+                for (int j = 0; j < n_tokens; ++j) {
+                    for (int i = n_audio_ctx; i < n_audio_ctx_pad; ++i) {
+                        data[j*n_audio_ctx_pad + i] = -INFINITY;
+                    }
+                }
+
+                ggml_backend_tensor_set(KQ_mask_cross, wstate.inp_mask.data(), 0, ggml_nelements(KQ_mask_cross)*sizeof(float));
+            }
         }
 
         logits = ggml_graph_node(gf, -1);
@@ -3194,6 +3295,14 @@ static bool log_mel_spectrogram(
     // Calculate the length of padding
     int64_t stage_1_pad = WHISPER_SAMPLE_RATE * 30;
     int64_t stage_2_pad = frame_size / 2;
+
+    // The reflective padding below reads samples[1 .. stage_2_pad], so an input
+    // shorter than stage_2_pad + 1 would read past the end of the buffer.
+    if (n_samples < stage_2_pad + 1) {
+        WHISPER_LOG_ERROR("%s: audio too short: %d samples, need at least %d\n",
+                __func__, n_samples, (int) stage_2_pad + 1);
+        return false;
+    }
 
     // Initialize a vector and copy data from C array to it.
     std::vector<float> samples_padded;
@@ -7180,6 +7289,11 @@ int whisper_full_with_state(
 
                 whisper_batch_prep_legacy(state->batch, prompt.data(), prompt.size(), 0, 0);
 
+                // Identify the SOT position: The first token after prompt
+                const int sot_index = (int) prompt.size() - (int) prompt_init.size();
+                // Include SOT in the decode mask so whisper_decode_internal() will copy to state->logits
+                state->batch.logits[sot_index] = 1;
+
                 if (!whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)) {
                     WHISPER_LOG_ERROR("%s: failed to decode\n", __func__);
                     return -8;
@@ -7192,8 +7306,13 @@ int whisper_full_with_state(
                     std::vector<float> logprobs(n_logits);
                     std::vector<float> probs(n_logits);
 
-                    whisper_compute_logprobs(state->logits, n_logits, logprobs);
-                    whisper_compute_probs(state->logits, n_logits, logprobs, probs);
+                    // Get the SOT logits, which aren't at position 0 if there was a prompt prefix
+                    const std::vector<float> sot_logits = state->logits;(
+                        state->logits.begin() + (size_t) sot_index * n_logits,
+                        state->logits.begin() + (size_t) (sot_index + 1) * n_logits);
+
+                    whisper_compute_logprobs(sot_logits, n_logits, logprobs);
+                    whisper_compute_probs(sot_logits, n_logits, logprobs, probs);
                     state->no_speech_prob = probs[whisper_token_nosp(ctx)];
                 }
 
